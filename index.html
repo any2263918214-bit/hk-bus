@@ -556,3 +556,1450 @@
     <div class="search-box">
       <div class="search-row" style="margin-bottom:8px;">
         <select id="tramDirSelect" onchange="onTramDirChange()">
+          <option value="W">西行（筲箕灣 → 銅鑼灣 → 中環 → 堅尼地城）</option>
+          <option value="E">東行（堅尼地城 → 中環 → 銅鑼灣 → 筲箕灣）</option>
+        </select>
+      </div>
+      <div class="search-row">
+        <select id="tramStopSelect" onchange="loadTramEta()"></select>
+        <button class="btn-primary" onclick="loadTramEta()">🔄 刷新</button>
+      </div>
+    </div>
+    <div id="tramResultArea"></div>
+  </div>
+
+  <!-- 5. 全港渡輪航線 -->
+  <div id="view-ferry" class="hidden">
+    <div class="card">
+      <div style="font-size:16px;font-weight:800;margin-bottom:6px;">⛴️ 全港主要渡輪航線及碼頭資訊</div>
+      <div style="font-size:12px;color:var(--subtext);margin-bottom:10px;">
+        涵蓋天星小輪、新渡輪、港九小輪、富裕小輪及珊瑚海船務（支援八達通及長者 $2 乘車優惠）
+      </div>
+      <div id="ferryListArea"></div>
+    </div>
+  </div>
+
+  <div class="footer-note">
+    數據來源：香港政府 DATA.GOV.HK 開放數據平台<br/>
+    全港九巴、龍運、城巴、專線小巴、嶼巴、港鐵巴士、港鐵、輕鐵、電車及渡輪全中文站名
+  </div>
+</div>
+
+<script>
+  // ==================== 1. 香港政府官方开放数据接口 ====================
+  const KMB_BASE = "https://data.etabus.gov.hk/v1/transport/kmb";
+  const CTB_BASE = "https://rt.data.gov.hk/v2/transport/citybus";
+  const GMB_BASE = "https://data.etagmb.gov.hk";
+  const NLB_BASE = "https://rt.data.gov.hk/v2/transport/nlb";
+  const MTR_RAIL_API = "https://rt.data.gov.hk/v1/transport/mtr/getSchedule.php";
+  const MTR_LRT_API = "https://rt.data.gov.hk/v1/transport/mtr/lrt/getSchedule";
+  const MTR_BUS_API = "https://rt.data.gov.hk/v1/transport/mtr/bus/getSchedule";
+  const TRAM_API = "https://rt.data.gov.hk/v1/transport/tramways/eta";
+
+  const cache = {
+    kmbRoutes: null,
+    kmbAllStops: null,
+    ctbRoutes: null,
+    gmbRoutes: null,
+    nlbRoutes: null,
+    kmbStops: new Map(),
+    ctbStops: new Map(),
+    gmbStopCoords: new Map()
+  };
+
+  let currentMode = "bus";
+  let currentQuery = "101";
+  let foundVariants = [];
+  let activeVariantIdx = 0;
+  let activeDirIdx = 0;
+  let currentStops = [];
+  let openedStopIdx = 0;
+  let nearestStopKey = null;
+  let watchAlert = null;
+  let autoTimer = null;
+  let loadToken = 0;
+
+  const OP_META = {
+    JOINT: { title: "九巴+城巴 聯營混排", color: "var(--joint)" },
+    KMB:   { title: "九巴 / 龍運", color: "var(--kmb)" },
+    CTB:   { title: "城巴", color: "var(--ctb)" },
+    MTRB:  { title: "港鐵接駁巴士", color: "var(--mtrb)" },
+    GMB:   { title: "專線小巴", color: "var(--gmb)" },
+    NLB:   { title: "新大嶼山巴士", color: "var(--nlb)" }
+  };
+
+  const REGION_NAME = { HKI: "港島", KLN: "九龍", NT: "新界" };
+
+  // ==================== 2. 全部 23 条港铁接驳巴士中文站名与起讫点数据库 ====================
+  const MTR_BUS_DATA = {
+    "K12": {
+      upDest: "八號花園",
+      downDest: "大埔墟站",
+      upStops: ["大埔墟站", "新達廣場", "廣福邨", "寶鄉橋", "安祥路", "安慈路", "八號花園總站"],
+      downStops: ["八號花園總站", "大埔中心", "安祥路", "廣福道", "運頭角里", "大埔墟站"]
+    },
+    "K14": {
+      upDest: "大埔墟站",
+      downDest: "大埔墟站",
+      upStops: ["大埔中心總站", "安祥路", "廣福道", "運頭角里", "大埔墟站"],
+      downStops: ["大埔中心總站", "安祥路", "廣福道", "運頭角里", "大埔墟站"]
+    },
+    "K17": {
+      upDest: "富善",
+      downDest: "大埔墟站",
+      upStops: ["大埔墟站", "廣福邨", "怡雅苑", "魚角", "救恩書院", "富善邨總站"],
+      downStops: ["富善邨總站", "救恩書院", "怡雅苑", "廣福邨", "大埔墟站"]
+    },
+    "K18": {
+      upDest: "廣福",
+      downDest: "大埔墟站",
+      upStops: ["大埔墟站", "廣福邨總站"],
+      downStops: ["廣福邨總站", "大埔墟站"]
+    },
+    "K51": {
+      upDest: "大欖",
+      downDest: "富泰",
+      upStops: [
+        "富泰邨總站", "嶺南大學", "彩暉花園", "景峰花園", "鳳地站", "澤豐花園", "屯門醫院",
+        "寶怡花園", "盈豐園", "良景邨", "田景邨", "建生邨", "青松觀", "紅橋", "新墟街市",
+        "屯門市中心", "安定邨", "兆麟苑", "三聖邨", "青山灣", "咖啡灣", "黃金泳灘", "掃管笏", "小欖", "大欖涌總站"
+      ],
+      downStops: [
+        "大欖涌總站", "小欖", "掃管笏", "黃金泳灘", "咖啡灣", "青山灣", "三聖邨", "兆麟苑",
+        "友愛邨", "屯門市中心", "新墟街市", "紅橋", "青松觀", "建生邨", "田景邨", "良景邨",
+        "盈豐園", "寶怡花園", "屯門醫院", "澤豐花園", "鳳地站", "景峰花園", "彩暉花園", "嶺南大學", "富泰邨總站"
+      ]
+    },
+    "K51A": {
+      upDest: "掃管笏",
+      downDest: "富泰",
+      upStops: ["富泰邨總站", "嶺南大學", "景峰花園", "紅橋", "屯門市中心", "安定邨", "三聖邨", "黃金泳灘", "掃管笏總站"],
+      downStops: ["掃管笏總站", "黃金泳灘", "三聖邨", "屯門市中心", "紅橋", "景峰花園", "嶺南大學", "富泰邨總站"]
+    },
+    "K52": {
+      upDest: "龍鼓灘",
+      downDest: "悅湖山莊",
+      upStops: [
+        "悅湖山莊總站", "屯門碼頭", "美樂花園", "蝴蝶站", "龍門居", "屯門站", "屯門市中心",
+        "安定邨", "三聖邨", "青山灣", "黃金泳灘", "掃管笏", "屯門泳池", "蝴蝶灣", "望后石", "龍鼓灘總站"
+      ],
+      downStops: [
+        "龍鼓灘總站", "望后石", "蝴蝶灣", "屯門泳池", "掃管笏", "黃金泳灘", "青山灣", "三聖邨",
+        "友愛邨", "屯門市中心", "屯門站", "龍門居", "蝴蝶站", "美樂花園", "屯門碼頭", "悅湖山莊總站"
+      ]
+    },
+    "K52A": {
+      upDest: "曾咀",
+      downDest: "屯門站",
+      upStops: ["屯門站", "龍門居", "蝴蝶灣", "龍鼓灘", "曾咀總站"],
+      downStops: ["曾咀總站", "龍鼓灘", "蝴蝶灣", "龍門居", "屯門站"]
+    },
+    "K52P": {
+      upDest: "屯門站",
+      downDest: "龍鼓灘",
+      upStops: ["龍鼓灘總站", "望后石", "蝴蝶灣", "屯門泳池", "掃管笏", "黃金泳灘", "三聖邨", "屯門市中心", "屯門站"],
+      downStops: ["龍鼓灘總站", "望后石", "蝴蝶灣", "屯門泳池", "掃管笏", "黃金泳灘", "三聖邨", "屯門市中心", "屯門站"]
+    },
+    "K53": {
+      upDest: "掃管笏（循環線）",
+      downDest: "屯門站",
+      upStops: ["屯門站", "屯門市中心", "安定邨", "三聖邨", "黃金泳灘", "掃管笏", "三聖邨", "屯門市中心", "屯門站"],
+      downStops: ["屯門站", "屯門市中心", "安定邨", "三聖邨", "黃金泳灘", "掃管笏", "三聖邨", "屯門市中心", "屯門站"]
+    },
+    "K54": {
+      upDest: "屯門市中心（循環線）",
+      downDest: "和田邨",
+      upStops: ["和田邨總站", "菁田邨", "欣田邨", "兆康站", "紅橋", "屯門市中心", "紅橋", "兆康站", "欣田邨", "菁田邨", "和田邨總站"],
+      downStops: ["和田邨總站", "菁田邨", "欣田邨", "兆康站", "紅橋", "屯門市中心", "紅橋", "兆康站", "欣田邨", "菁田邨", "和田邨總站"]
+    },
+    "K58": {
+      upDest: "青山灣",
+      downDest: "富泰",
+      upStops: ["富泰邨總站", "兆康站", "建生邨", "良景邨", "田景邨", "山景邨", "屯門站", "屯門市中心", "安定邨", "三聖邨", "青山灣總站"],
+      downStops: ["青山灣總站", "三聖邨", "友愛邨", "屯門市中心", "屯門站", "山景邨", "田景邨", "良景邨", "建生邨", "兆康站", "富泰邨總站"]
+    },
+    "K65": {
+      upDest: "流浮山",
+      downDest: "元朗站",
+      upStops: ["元朗站", "又新街", "大棠路", "元朗廣場", "水邊圍邨", "屏山", "坑尾村", "天水圍站", "天盛苑", "廈村", "輞井圍", "流浮山總站"],
+      downStops: ["流浮山總站", "輞井圍", "廈村", "天盛苑", "天水圍站", "坑尾村", "屏山", "水邊圍邨", "元朗廣場", "大棠路", "又新街", "元朗站"]
+    },
+    "K65A": {
+      upDest: "流浮山",
+      downDest: "天水圍站",
+      upStops: ["天水圍站", "天盛苑", "廈村", "流浮山總站"],
+      downStops: ["流浮山總站", "廈村", "天盛苑", "天水圍站"]
+    },
+    "K66": {
+      upDest: "大棠",
+      downDest: "朗屏",
+      upStops: ["朗屏邨總站", "朗屏站", "元朗廣場", "教育路", "千色匯", "崇正新村", "大棠山道", "大棠黃泥墩村總站"],
+      downStops: ["大棠黃泥墩村總站", "大棠山道", "崇正新村", "千色匯", "教育路", "元朗廣場", "朗屏站", "朗屏邨總站"]
+    },
+    "K68": {
+      upDest: "元朗公園（循環線）",
+      downDest: "元朗工業邨",
+      upStops: ["元朗工業邨總站", "朗屏站", "元朗廣場", "教育路", "元朗公園", "教育路", "元朗廣場", "朗屏站", "元朗工業邨總站"],
+      downStops: ["元朗工業邨總站", "朗屏站", "元朗廣場", "教育路", "元朗公園", "教育路", "元朗廣場", "朗屏站", "元朗工業邨總站"]
+    },
+    "K73": {
+      upDest: "元朗西",
+      downDest: "天恆",
+      upStops: ["天恆邨總站", "天逸邨", "天富苑", "頌富", "天晴邨", "嘉湖山莊美湖居", "嘉湖山莊麗湖居", "天慈邨", "朗屏站", "元朗廣場", "元朗西總站"],
+      downStops: ["元朗西總站", "元朗廣場", "朗屏站", "天慈邨", "嘉湖山莊麗湖居", "嘉湖山莊美湖居", "天晴邨", "頌富", "天富苑", "天逸邨", "天恆邨總站"]
+    },
+    "K74": {
+      upDest: "凹頭（循環線）",
+      downDest: "天水圍市中心",
+      upStops: ["天水圍市中心總站", "天瑞邨", "天耀邨", "朗屏站", "元朗大馬路", "博愛醫院", "凹頭", "元朗大馬路", "朗屏站", "天耀邨", "天瑞邨", "天水圍市中心總站"],
+      downStops: ["天水圍市中心總站", "天瑞邨", "天耀邨", "朗屏站", "元朗大馬路", "博愛醫院", "凹頭", "元朗大馬路", "朗屏站", "天耀邨", "天瑞邨", "天水圍市中心總站"]
+    },
+    "K75A": {
+      upDest: "洪水橋（循環線）",
+      downDest: "天水圍站",
+      upStops: ["天水圍站", "廈村", "洪水橋", "洪福邨", "廈村", "天水圍站"],
+      downStops: ["天水圍站", "廈村", "洪水橋", "洪福邨", "廈村", "天水圍站"]
+    },
+    "K75P": {
+      upDest: "洪水橋（循環線）",
+      downDest: "天瑞",
+      upStops: ["天瑞總站", "天耀邨", "天水圍站", "廈村", "洪福邨", "洪水橋", "天水圍站", "天耀邨", "天瑞總站"],
+      downStops: ["天瑞總站", "天耀邨", "天水圍站", "廈村", "洪福邨", "洪水橋", "天水圍站", "天耀邨", "天瑞總站"]
+    },
+    "K75S": {
+      upDest: "洪福邨（循環線）",
+      downDest: "天水圍站",
+      upStops: ["天水圍站", "洪福邨", "天水圍站"],
+      downStops: ["天水圍站", "洪福邨", "天水圍站"]
+    },
+    "K76": {
+      upDest: "天水圍站",
+      downDest: "天恆",
+      upStops: ["天恆邨總站", "天逸邨", "天富苑", "天恩邨", "天悅邨", "天慈邨", "天水圍站"],
+      downStops: ["天水圍站", "天慈邨", "天悅邨", "天恩邨", "天富苑", "天逸邨", "天恆邨總站"]
+    },
+    "506": {
+      upDest: "兆麟",
+      downDest: "屯門碼頭",
+      upStops: ["屯門碼頭總站", "美樂花園", "蝴蝶站", "龍門居", "青雲站", "建安站", "屯門站", "屯門市中心", "安定邨", "兆麟總站"],
+      downStops: ["兆麟總站", "友愛邨", "屯門市中心", "屯門站", "建安站", "青雲站", "龍門居", "蝴蝶站", "美樂花園", "屯門碼頭總站"]
+    }
+  };
+
+  function resolveMtrBusChineseStopName(route, dirFilter, indexInList, totalInList) {
+    const info = MTR_BUS_DATA[route];
+    if (!info) return `第 ${indexInList + 1} 站`;
+    const list = dirFilter === "D" ? info.downStops : info.upStops;
+    if (!list || !list.length) return `第 ${indexInList + 1} 站`;
+    if (indexInList < list.length) return list[indexInList];
+    const mappedIdx = Math.min(list.length - 1, Math.round((indexInList / Math.max(1, totalInList - 1)) * (list.length - 1)));
+    return list[mappedIdx];
+  }
+
+  // ==================== 3. 港铁重铁 + 机场快线数据库 ====================
+  const MTR_LINES = [
+    { code: "TWL", name: "荃灣綫 (中環 ↔ 荃灣)", color: "#e2231a", stations: [
+      ["CEN","中環"],["ADM","金鐘"],["TST","尖沙咀"],["JOR","佐敦"],["YMT","油麻地"],["MOK","旺角"],["PRE","太子"],
+      ["SSP","深水埗"],["CSW","長沙灣"],["LCK","荔枝角"],["MEF","美孚"],["LAK","荔景"],["KWF","葵芳"],["KWH","葵興"],["TWH","大窩口"],["TSW","荃灣"]
+    ]},
+    { code: "KTL", name: "觀塘綫 (黃埔 ↔ 調景嶺)", color: "#00ab4e", stations: [
+      ["WHA","黃埔"],["HOM","何文田"],["YMT","油麻地"],["MOK","旺角"],["PRE","太子"],["SKM","石硤尾"],["KOT","九龍塘"],
+      ["LOF","樂富"],["WTS","黃大仙"],["DIH","鑽石山"],["CHH","彩虹"],["KOB","九龍灣"],["NTK","牛頭角"],["KWT","觀塘"],["LAT","藍田"],["YAT","油塘"],["TIK","調景嶺"]
+    ]},
+    { code: "ISL", name: "港島綫 (堅尼地城 ↔ 柴灣)", color: "#007dc5", stations: [
+      ["KET","堅尼地城"],["HKU","香港大學"],["SYP","西營盤"],["SHW","上環"],["CEN","中環"],["ADM","金鐘"],["WAC","灣仔"],
+      ["CAB","銅鑼灣"],["TIH","天后"],["FOH","炮台山"],["NOP","北角"],["QUB","鰂魚涌"],["TAK","太古"],["SWH","西灣河"],["SKW","筲箕灣"],["HFC","杏花邨"],["CHW","柴灣"]
+    ]},
+    { code: "TML", name: "屯馬綫 (烏溪沙 ↔ 屯門)", color: "#9a3b26", stations: [
+      ["WKS","烏溪沙"],["MOS","馬鞍山"],["HEO","恆安"],["TSH","大水坑"],["SHM","石門"],["CIO","第一城"],["STW","沙田圍"],["CKT","車公廟"],
+      ["TAW","大圍"],["HIK","顯徑"],["DIH","鑽石山"],["KAT","啟德"],["SUW","宋皇臺"],["TKW","土瓜灣"],["HOM","何文田"],["HUH","紅磡"],
+      ["ETS","尖東"],["AUS","柯士甸"],["NAC","南昌"],["MEF","美孚"],["TWW","荃灣西"],["KSR","錦上路"],["YUL","元朗"],["LOP","朗屏"],["TIS","天水圍"],["SIH","兆康"],["TUM","屯門"]
+    ]},
+    { code: "EAL", name: "東鐵綫 (金鐘 ↔ 羅湖/落馬洲)", color: "#5eb6e4", stations: [
+      ["ADM","金鐘"],["EXC","會展"],["HUH","紅磡"],["MKK","旺角東"],["KOT","九龍塘"],["TAW","大圍"],["SHT","沙田"],["FOT","火炭"],
+      ["RAC","馬場"],["UNI","大學"],["TAP","大埔墟"],["TWO","太和"],["FAN","粉嶺"],["SHS","上水"],["LOW","羅湖"],["LMC","落馬洲"]
+    ]},
+    { code: "TKL", name: "將軍澳綫 (北角 ↔ 寶琳/康城)", color: "#a35eb5", stations: [
+      ["NOP","北角"],["QUB","鰂魚涌"],["YAT","油塘"],["TIK","調景嶺"],["TKO","將軍澳"],["LHP","康城"],["HAH","坑口"],["POA","寶琳"]
+    ]},
+    { code: "TCL", name: "東涌綫 (香港 ↔ 東涌)", color: "#f38b00", stations: [
+      ["HOK","香港"],["KOW","九龍"],["OLY","奧運"],["NAC","南昌"],["LAK","荔景"],["TSY","青衣"],["SUN","欣澳"],["TUC","東涌"]
+    ]},
+    { code: "AEL", name: "機場快綫 (香港 ↔ 博覽館)", color: "#00888a", stations: [
+      ["HOK","香港"],["KOW","九龍"],["TSY","青衣"],["AIR","機場"],["AWE","博覽館"]
+    ]},
+    { code: "SIL", name: "南港島綫 (金鐘 ↔ 海怡半島)", color: "#b6bd00", stations: [
+      ["ADM","金鐘"],["OCP","海洋公園"],["WCH","黃竹坑"],["LET","利東"],["SOH","海怡半島"]
+    ]},
+    { code: "DRL", name: "迪士尼綫 (欣澳 ↔ 迪士尼)", color: "#f550a6", stations: [
+      ["SUN","欣澳"],["DIS","迪士尼"]
+    ]}
+  ];
+
+  const STATION_NAME_MAP = {};
+  MTR_LINES.forEach(l => l.stations.forEach(([code, name]) => { STATION_NAME_MAP[code] = name; }));
+
+  // ==================== 4. 全港全部 68 个轻铁站完整中文名数据库 ====================
+  const LRT_STATION_GROUPS = [
+    {
+      group: "屯門區輕鐵站（共 36 站）",
+      stations: [
+        ["001","屯門碼頭"],["010","美樂"],["015","蝴蝶"],["020","輕鐵車廠"],["030","龍門"],
+        ["040","青山村"],["050","青雲"],["060","建安"],["070","河田"],["075","蔡意橋"],
+        ["080","澤豐"],["090","屯門醫院"],["100","兆康"],["110","麒麟"],["120","青松"],
+        ["130","建生"],["140","田景"],["150","良景"],["160","新圍"],["170","石排"],
+        ["180","山景(北)"],["190","山景(南)"],["200","鳴琴"],["212","大興(北)"],["220","大興(南)"],
+        ["230","銀圍"],["240","兆禧"],["250","屯門泳池"],["260","豐景園"],["265","兆麟"],
+        ["270","安定"],["275","友愛"],["280","屯門市中心"],["295","屯門"],["300","杯渡"],
+        ["310","何福堂"],["320","新墟"],["330","景峰"],["340","鳳地"],["350","藍地"],
+        ["360","泥圍"],["370","鍾屋村"],["380","亦園"],["920","三聖"]
+      ]
+    },
+    {
+      group: "天水圍區輕鐵站（共 17 站）",
+      stations: [
+        ["430","天水圍"],["435","天慈"],["445","天耀"],["448","樂湖"],["450","天瑞"],
+        ["455","翠湖"],["460","天榮"],["468","銀座"],["480","天湖"],["490","濕地公園"],
+        ["500","天秀"],["510","天悅"],["520","天富"],["530","頌富"],["540","天逸"],
+        ["550","天恆"],["425","坑尾村"]
+      ]
+    },
+    {
+      group: "元朗區輕鐵站（共 7 站）",
+      stations: [
+        ["390","洪水橋"],["400","塘坊村"],["560","屏山"],["570","水邊圍"],
+        ["580","豐年路"],["590","康樂路"],["600","大棠路"],["610","元朗"]
+      ]
+    }
+  ];
+
+  // ==================== 5. 香港电车 (叮叮车) 全中文站名数据库 ====================
+  const TRAM_STOPS = {
+    W: [
+      ["01W","筲箕灣總站"],["03W","愛秩序灣道"],["07W","西灣河文娛中心"],["11W","康山"],
+      ["15W","太古城中心"],["19W","鰂魚涌街"],["23W","北角道"],["27W","春秧街"],
+      ["31W","炮台山"],["35W","天后"],["39W","銅鑼灣波斯富街"],["43W","堅拿道西"],
+      ["47W","灣仔菲林明道"],["51W","軍器廠街"],["55W","金鐘港鐵站"],["61W","中環畢打街"],
+      ["67W","機利文街"],["73W","上環西港城"],["79W","修打蘭街"],["87W","西營盤正街"],
+      ["93W","屈地街"],["99W","石塘咀"],["105W","堅尼地城總站"]
+    ],
+    E: [
+      ["01E","堅尼地城總站"],["07E","石塘咀"],["13E","屈地街"],["19E","西營盤正街"],
+      ["27E","修打蘭街"],["33E","上環西港城"],["39E","機利文街"],["45E","中環畢打街"],
+      ["51E","金鐘港鐵站"],["55E","軍器廠街"],["59E","灣仔菲林明道"],["63E","堅拿道西"],
+      ["67E","銅鑼灣怡和街"],["71E","維多利亞公園"],["75E","炮台山"],["83E","北角道"],
+      ["87E","鰂魚涌街"],["91E","太古城中心"],["95E","康山"],["99E","西灣河文娛中心"],
+      ["103E","愛秩序灣道"],["105E","筲箕灣總站"]
+    ]
+  };
+
+  // ==================== 6. 全港渡轮航线中文数据库 ====================
+  const FERRY_ROUTES = [
+    { name: "中環 ↔ 尖沙咀（天星小輪）", freq: "約 6 - 12 分鐘一班", time: "航程約 9 分鐘", fare: "平日 $4.0-$5.0 / 假日 $5.6-$6.5", pier: "中環 7 號碼頭 / 尖沙咀天星碼頭" },
+    { name: "灣仔 ↔ 尖沙咀（天星小輪）", freq: "約 8 - 15 分鐘一班", time: "航程約 8 分鐘", fare: "平日 $4.0 / 假日 $5.6", pier: "灣仔渡輪碼頭 / 尖沙咀天星碼頭" },
+    { name: "中環 ↔ 長洲（新渡輪）", freq: "約 30 - 60 分鐘一班（設通宵班次）", time: "普通渡輪 55 分鐘 / 高速船 35 分鐘", fare: "平日 $14.8 起 / 假日 $22.0 起", pier: "中環 5 號碼頭" },
+    { name: "中環 ↔ 梅窩（新渡輪）", freq: "約 30 - 60 分鐘一班（設通宵班次）", time: "普通渡輪 55 分鐘 / 高速船 35 分鐘", fare: "平日 $17.2 起 / 假日 $25.4 起", pier: "中環 6 號碼頭" },
+    { name: "中環 ↔ 南丫島榕樹灣（港九小輪）", freq: "約 30 - 60 分鐘一班", time: "航程約 27 分鐘", fare: "平日 $22.1 / 假日 $30.8", pier: "中環 4 號碼頭" },
+    { name: "中環 ↔ 南丫島索罟灣（港九小輪）", freq: "約 45 - 90 分鐘一班", time: "航程約 35 分鐘", fare: "平日 $27.5 / 假日 $38.7", pier: "中環 4 號碼頭" },
+    { name: "中環 ↔ 坪洲（港九小輪）", freq: "約 45 - 60 分鐘一班", time: "普通船 40 分鐘 / 快船 25 分鐘", fare: "平日 $19.8 起 / 假日 $28.4 起", pier: "中環 6 號碼頭" },
+    { name: "北角 ↔ 紅磡 / 九龍城（新渡輪）", freq: "約 30 分鐘一班", time: "航程約 8 - 12 分鐘", fare: "統一票價 $10.5", pier: "北角碼頭（西翼）" },
+    { name: "西灣河 ↔ 觀塘 / 鯉魚門（珊瑚海船務）", freq: "約 30 分鐘一班", time: "航程約 10 - 15 分鐘", fare: "統一票價 $9.0", pier: "西灣河碼頭" },
+    { name: "屯門 ↔ 東涌 ↔ 沙螺灣 ↔ 大澳（富裕小輪）", freq: "平日約 2 小時一班 / 假日加密", time: "全程約 55 分鐘", fare: "平日 $25.0 / 假日 $30.0", pier: "屯門渡輪碼頭 / 東涌發展碼頭" }
+  ];
+
+  // ==================== 7. 通用工具函数 ====================
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  async function fetchJson(url, options) {
+    const res = await fetch(url, options);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  async function mapWithConcurrency(items, limit, fn) {
+    const results = new Array(items.length);
+    let idx = 0;
+    async function worker() {
+      while (idx < items.length) {
+        const i = idx++;
+        results[i] = await fn(items[i], i);
+      }
+    }
+    const workers = Array.from({ length: Math.min(limit, items.length) }, () => worker());
+    await Promise.all(workers);
+    return results;
+  }
+
+  function parseHkDate(str) {
+    if (!str) return null;
+    if (str.includes(" ") && !str.includes("T")) {
+      return new Date(str.replace(" ", "T") + "+08:00");
+    }
+    return new Date(str);
+  }
+
+  function isValidUpcomingEta(dateObj) {
+    if (!dateObj || isNaN(dateObj.getTime())) return false;
+    return (dateObj.getTime() - Date.now()) >= -120000;
+  }
+
+  function formatMinutes(dateObj) {
+    if (!dateObj || isNaN(dateObj.getTime())) return null;
+    const mins = Math.floor((dateObj.getTime() - Date.now()) / 60000);
+    return mins <= 0 ? "即將到站" : `${mins} 分鐘`;
+  }
+
+  function formatClock(dateObj) {
+    if (!dateObj || isNaN(dateObj.getTime())) return "";
+    return dateObj.toLocaleTimeString("zh-HK", { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
+
+  function setUpdatedStamp(text) {
+    if (text) {
+      document.getElementById("updateTime").textContent = text;
+      return;
+    }
+    const nowStr = new Date().toLocaleTimeString("zh-HK", {
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
+    });
+    document.getElementById("updateTime").textContent = `已更新 ${nowStr}`;
+  }
+
+  function calcDistance(lat1, lon1, lat2, lon2) {
+    const R = 6371e3;
+    const toRad = x => (x * Math.PI) / 180;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
+  // ==================== 8. 顶部交通模式切换 ====================
+  function switchMode(mode) {
+    currentMode = mode;
+    ["bus", "mtr", "lrt", "tram", "ferry"].forEach(m => {
+      document.getElementById(`nav-${m}`).classList.toggle("active", m === mode);
+      document.getElementById(`view-${m}`).classList.toggle("hidden", m !== mode);
+    });
+
+    if (autoTimer) clearInterval(autoTimer);
+
+    if (mode === "bus") {
+      autoTimer = setInterval(() => { if (currentStops.length) refreshEtas(); }, 30000);
+    } else if (mode === "mtr") {
+      loadMtrEta();
+      autoTimer = setInterval(loadMtrEta, 20000);
+    } else if (mode === "lrt") {
+      loadLrtEta();
+      autoTimer = setInterval(loadLrtEta, 20000);
+    } else if (mode === "tram") {
+      loadTramEta();
+      autoTimer = setInterval(loadTramEta, 20000);
+    } else if (mode === "ferry") {
+      setUpdatedStamp("常規航線表");
+    }
+  }
+
+  // ==================== 9. 巴士 / 小巴 / 港铁巴士模块 ====================
+  function getFavorites() {
+    try {
+      const saved = JSON.parse(localStorage.getItem("hk_all_bus_favs"));
+      return Array.isArray(saved) && saved.length ? saved : ["101", "960", "A21", "44A", "K51", "3M"];
+    } catch {
+      return ["101", "960", "A21", "44A", "K51", "3M"];
+    }
+  }
+
+  function toggleFavorite(route) {
+    let favs = getFavorites();
+    favs = favs.includes(route) ? favs.filter(r => r !== route) : [route, ...favs];
+    localStorage.setItem("hk_all_bus_favs", JSON.stringify(favs.slice(0, 14)));
+    renderFavBar();
+    renderRouteCard();
+  }
+
+  function renderFavBar() {
+    const favs = getFavorites();
+    document.getElementById("favBar").innerHTML = favs.map((r, i) => `
+      <button class="fav-chip ${r === currentQuery ? "active" : ""}" onclick="quickPickFav(${i})">
+        ${escapeHtml(r)}
+      </button>
+    `).join("");
+  }
+
+  function quickPickFav(idx) {
+    const favs = getFavorites();
+    if (!favs[idx]) return;
+    document.getElementById("routeInput").value = favs[idx];
+    searchAllBus();
+  }
+
+  async function ensureIndexes() {
+    const tasks = [];
+    if (!cache.kmbRoutes) {
+      tasks.push(fetchJson(`${KMB_BASE}/route/`).then(r => { cache.kmbRoutes = r.data || []; }).catch(() => { cache.kmbRoutes = []; }));
+    }
+    if (!cache.ctbRoutes) {
+      tasks.push(fetchJson(`${CTB_BASE}/route/CTB`).then(r => { cache.ctbRoutes = r.data || []; }).catch(() => { cache.ctbRoutes = []; }));
+    }
+    if (!cache.gmbRoutes) {
+      tasks.push(fetchJson(`${GMB_BASE}/route`).then(r => { cache.gmbRoutes = (r.data && r.data.routes) || {}; }).catch(() => { cache.gmbRoutes = {}; }));
+    }
+    if (!cache.nlbRoutes) {
+      tasks.push(fetchJson(`${NLB_BASE}/route.php?action=list`).then(r => { cache.nlbRoutes = r.routes || []; }).catch(() => { cache.nlbRoutes = []; }));
+    }
+    await Promise.all(tasks);
+  }
+
+  async function getKmbStop(stopId) {
+    if (cache.kmbStops.has(stopId)) return cache.kmbStops.get(stopId);
+    const res = await fetchJson(`${KMB_BASE}/stop/${stopId}`);
+    cache.kmbStops.set(stopId, res.data);
+    return res.data;
+  }
+
+  async function getCtbStop(stopId) {
+    if (cache.ctbStops.has(stopId)) return cache.ctbStops.get(stopId);
+    const res = await fetchJson(`${CTB_BASE}/stop/${stopId}`);
+    cache.ctbStops.set(stopId, res.data);
+    return res.data;
+  }
+
+  async function searchAllBus() {
+    const raw = document.getElementById("routeInput").value.trim().toUpperCase();
+    if (!raw) return;
+
+    const myToken = ++loadToken;
+    currentQuery = raw;
+    nearestStopKey = null;
+    openedStopIdx = 0;
+    renderFavBar();
+
+    document.getElementById("opTabs").innerHTML = "";
+    document.getElementById("routeHeaderArea").innerHTML = "";
+    document.getElementById("stopsArea").innerHTML =
+      `<div class="msg-box">正在搜尋全港營辦商的 <b>${escapeHtml(raw)}</b> 路線...</div>`;
+
+    await ensureIndexes();
+    if (myToken !== loadToken) return;
+
+    const variants = [];
+
+    // 1. 九巴 / 龍運
+    const kmbMatches = cache.kmbRoutes.filter(r => r.route === raw);
+    let kmbVariant = null;
+    if (kmbMatches.length > 0) {
+      const preferredType = kmbMatches.some(r => r.service_type === "1") ? "1" : kmbMatches[0].service_type;
+      const typeRows = kmbMatches.filter(r => r.service_type === preferredType);
+      const dirs = [];
+      const outRow = typeRows.find(r => r.bound === "O");
+      const inRow = typeRows.find(r => r.bound === "I");
+      if (outRow) dirs.push({ label: "往方向", orig: outRow.orig_tc, dest: outRow.dest_tc, bound: "outbound", serviceType: preferredType });
+      if (inRow) dirs.push({ label: "回程方向", orig: inRow.orig_tc, dest: inRow.dest_tc, bound: "inbound", serviceType: preferredType });
+      if (dirs.length > 0) {
+        kmbVariant = { op: "KMB", route: raw, title: "九巴 / 龍運", dirs };
+        variants.push(kmbVariant);
+      }
+    }
+
+    // 2. 城巴 CTB
+    const ctbMatch = cache.ctbRoutes.find(r => r.route === raw);
+    let ctbVariant = null;
+    let ctbOutRaw = [];
+    let ctbInRaw = [];
+    if (ctbMatch) {
+      const [outStopsRes, inStopsRes] = await Promise.all([
+        fetchJson(`${CTB_BASE}/route-stop/CTB/${encodeURIComponent(raw)}/outbound`).catch(() => ({ data: [] })),
+        fetchJson(`${CTB_BASE}/route-stop/CTB/${encodeURIComponent(raw)}/inbound`).catch(() => ({ data: [] }))
+      ]);
+      if (myToken !== loadToken) return;
+      ctbOutRaw = outStopsRes.data || [];
+      ctbInRaw = inStopsRes.data || [];
+      const dirs = [];
+      if (ctbOutRaw.length > 0) dirs.push({ label: "往方向", orig: ctbMatch.orig_tc, dest: ctbMatch.dest_tc, bound: "outbound" });
+      if (ctbInRaw.length > 0) dirs.push({ label: "回程方向", orig: ctbMatch.dest_tc, dest: ctbMatch.orig_tc, bound: "inbound" });
+      if (dirs.length > 0) {
+        ctbVariant = { op: "CTB", route: raw, title: "城巴", dirs };
+        variants.push(ctbVariant);
+      }
+    }
+
+    // 九巴 + 城巴聯營混排
+    if (kmbVariant && ctbVariant) {
+      const [ctbOutFirst, ctbInFirst] = await Promise.all([
+        ctbOutRaw[0] ? getCtbStop(ctbOutRaw[0].stop).catch(() => null) : null,
+        ctbInRaw[0] ? getCtbStop(ctbInRaw[0].stop).catch(() => null) : null
+      ]);
+
+      const jointDirs = await Promise.all(kmbVariant.dirs.map(async d => {
+        const kRs = await fetchJson(`${KMB_BASE}/route-stop/${encodeURIComponent(raw)}/${d.bound}/${d.serviceType}`).catch(() => ({ data: [] }));
+        const kFirst = kRs.data && kRs.data[0] ? await getKmbStop(kRs.data[0].stop).catch(() => null) : null;
+        let matchedCtbBound = d.bound;
+        if (kFirst && kFirst.lat && ctbOutFirst && ctbInFirst) {
+          const distOut = calcDistance(parseFloat(kFirst.lat), parseFloat(kFirst.long), parseFloat(ctbOutFirst.lat), parseFloat(ctbOutFirst.long));
+          const distIn = calcDistance(parseFloat(kFirst.lat), parseFloat(kFirst.long), parseFloat(ctbInFirst.lat), parseFloat(ctbInFirst.long));
+          matchedCtbBound = distOut <= distIn ? "outbound" : "inbound";
+        }
+        return {
+          label: d.label,
+          orig: d.orig,
+          dest: d.dest,
+          kmbBound: d.bound,
+          kmbServiceType: d.serviceType,
+          ctbBound: matchedCtbBound
+        };
+      }));
+      if (myToken !== loadToken) return;
+
+      variants.unshift({
+        op: "JOINT",
+        route: raw,
+        title: "九巴+城巴 聯營混排",
+        dirs: jointDirs
+      });
+    }
+
+    // 3. 港鐵接駁巴士 MTR Bus（全中文終點站及站名）
+    if (MTR_BUS_DATA[raw]) {
+      const mInfo = MTR_BUS_DATA[raw];
+      const dirs = [{ label: "往方向", dest: mInfo.upDest, dirFilter: "U" }];
+      if (mInfo.downDest && mInfo.downDest !== mInfo.upDest) {
+        dirs.push({ label: "回程方向", dest: mInfo.downDest, dirFilter: "D" });
+      }
+      variants.push({
+        op: "MTRB",
+        route: raw,
+        title: "港鐵接駁巴士",
+        dirs
+      });
+    }
+
+    // 4. 全港綠色專線小巴 GMB
+    const gmbRegions = ["HKI", "KLN", "NT"].filter(reg =>
+      Array.isArray(cache.gmbRoutes[reg]) && cache.gmbRoutes[reg].includes(raw)
+    );
+    for (const reg of gmbRegions) {
+      try {
+        const gRes = await fetchJson(`${GMB_BASE}/route/${reg}/${encodeURIComponent(raw)}`);
+        if (myToken !== loadToken) return;
+        const list = gRes.data || [];
+        const mainItem = list.find(x => (x.description_tc || "").includes("正常")) || list[0];
+        if (mainItem && Array.isArray(mainItem.directions) && mainItem.directions.length > 0) {
+          variants.push({
+            op: "GMB",
+            route: raw,
+            region: reg,
+            title: `小巴 (${REGION_NAME[reg]})`,
+            dirs: mainItem.directions.map(d => ({
+              label: `${REGION_NAME[reg]}專線`,
+              orig: d.orig_tc,
+              dest: d.dest_tc,
+              routeId: mainItem.route_id,
+              routeSeq: d.route_seq
+            }))
+          });
+        }
+      } catch {}
+    }
+
+    // 5. 新大嶼山巴士 NLB
+    const nlbMatches = cache.nlbRoutes.filter(r => r.routeNo === raw);
+    if (nlbMatches.length > 0) {
+      variants.push({
+        op: "NLB",
+        route: raw,
+        title: "新大嶼山巴士",
+        dirs: nlbMatches.map(r => {
+          const parts = (r.routeName_c || "").split(">");
+          return {
+            label: "嶼巴路線",
+            orig: (parts[0] || "").trim(),
+            dest: (parts[1] || r.routeName_c || "").trim(),
+            routeId: r.routeId
+          };
+        })
+      });
+    }
+
+    if (variants.length === 0) {
+      document.getElementById("stopsArea").innerHTML =
+        `<div class="msg-box">全港九巴、龍運、城巴、港鐵巴士、專線小巴及嶼巴均找不到路線「<b>${escapeHtml(raw)}</b>」，請檢查路線編號。</div>`;
+      return;
+    }
+
+    foundVariants = variants;
+    activeVariantIdx = 0;
+    activeDirIdx = 0;
+    renderOperatorTabs();
+    renderRouteCard();
+    await loadCurrentDirectionStops();
+
+    if (autoTimer) clearInterval(autoTimer);
+    autoTimer = setInterval(() => { if (currentMode === "bus" && currentStops.length) refreshEtas(); }, 30000);
+  }
+
+  function renderOperatorTabs() {
+    const el = document.getElementById("opTabs");
+    if (foundVariants.length <= 1) {
+      el.innerHTML = "";
+      return;
+    }
+    el.innerHTML = foundVariants.map((v, idx) => `
+      <button class="op-tab ${idx === activeVariantIdx ? "active" : ""}" onclick="selectVariant(${idx})">
+        <span class="dot" style="background:${OP_META[v.op].color}"></span>
+        <span>${escapeHtml(v.title)}</span>
+      </button>
+    `).join("");
+  }
+
+  async function selectVariant(idx) {
+    if (idx === activeVariantIdx) return;
+    activeVariantIdx = idx;
+    activeDirIdx = 0;
+    openedStopIdx = 0;
+    nearestStopKey = null;
+    renderOperatorTabs();
+    renderRouteCard();
+    await loadCurrentDirectionStops();
+  }
+
+  function renderRouteCard() {
+    const variant = foundVariants[activeVariantIdx];
+    if (!variant) return;
+    const meta = OP_META[variant.op];
+    const isFav = getFavorites().includes(variant.route);
+
+    document.getElementById("routeHeaderArea").innerHTML = `
+      <div class="card">
+        <div class="route-header">
+          <div class="route-title-wrap">
+            <span class="op-badge" style="background:${meta.color}">${escapeHtml(variant.title)}</span>
+            <span class="route-badge">${escapeHtml(variant.route)}</span>
+          </div>
+          <div class="route-actions">
+            <button class="btn-small" onclick="refreshEtas()">🔄 刷新</button>
+            <button class="btn-small" onclick="toggleFavorite('${escapeHtml(variant.route)}')">
+              ${isFav ? "★ 已收藏" : "☆ 收藏"}
+            </button>
+          </div>
+        </div>
+        <div class="dir-tabs">
+          ${variant.dirs.map((d, idx) => `
+            <button class="dir-tab ${idx === activeDirIdx ? "active" : ""}" onclick="switchDirection(${idx})">
+              <span>${escapeHtml(d.label)}</span>
+              <span class="dir-dest">往 ${escapeHtml(d.dest)}</span>
+            </button>
+          `).join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  async function switchDirection(idx) {
+    if (idx === activeDirIdx) return;
+    activeDirIdx = idx;
+    openedStopIdx = 0;
+    nearestStopKey = null;
+    renderRouteCard();
+    await loadCurrentDirectionStops();
+  }
+
+  async function loadCurrentDirectionStops() {
+    const myToken = ++loadToken;
+    const variant = foundVariants[activeVariantIdx];
+    const dir = variant.dirs[activeDirIdx];
+    const stopsArea = document.getElementById("stopsArea");
+    stopsArea.innerHTML = `<div class="msg-box">正在載入沿途車站...</div>`;
+
+    try {
+      if (variant.op === "KMB") {
+        const rsRes = await fetchJson(`${KMB_BASE}/route-stop/${encodeURIComponent(variant.route)}/${dir.bound}/${dir.serviceType}`);
+        const stops = await mapWithConcurrency(rsRes.data || [], 12, async item => {
+          const info = await getKmbStop(item.stop);
+          return {
+            key: `KMB-${item.stop}-${item.seq}`,
+            seq: String(item.seq),
+            stopId: item.stop,
+            name: (info && info.name_tc) || "九巴車站",
+            lat: info ? parseFloat(info.lat) : null,
+            long: info ? parseFloat(info.long) : null,
+            fareText: "",
+            etas: []
+          };
+        });
+        if (myToken !== loadToken) return;
+        currentStops = stops;
+
+      } else if (variant.op === "CTB") {
+        const rsRes = await fetchJson(`${CTB_BASE}/route-stop/CTB/${encodeURIComponent(variant.route)}/${dir.bound}`);
+        const stops = await mapWithConcurrency(rsRes.data || [], 12, async item => {
+          const info = await getCtbStop(item.stop);
+          return {
+            key: `CTB-${item.stop}-${item.seq}`,
+            seq: String(item.seq),
+            stopId: item.stop,
+            name: (info && info.name_tc) || "城巴車站",
+            lat: info ? parseFloat(info.lat) : null,
+            long: info ? parseFloat(info.long) : null,
+            fareText: "",
+            etas: []
+          };
+        });
+        if (myToken !== loadToken) return;
+        currentStops = stops;
+
+      } else if (variant.op === "JOINT") {
+        const [kmbRs, ctbRs] = await Promise.all([
+          fetchJson(`${KMB_BASE}/route-stop/${encodeURIComponent(variant.route)}/${dir.kmbBound}/${dir.kmbServiceType}`),
+          fetchJson(`${CTB_BASE}/route-stop/CTB/${encodeURIComponent(variant.route)}/${dir.ctbBound}`)
+        ]);
+        const [kmbStops, ctbStops] = await Promise.all([
+          mapWithConcurrency(kmbRs.data || [], 12, async item => {
+            const info = await getKmbStop(item.stop);
+            return { seq: String(item.seq), stopId: item.stop, name: (info && info.name_tc) || "聯營車站", lat: info ? parseFloat(info.lat) : null, long: info ? parseFloat(info.long) : null };
+          }),
+          mapWithConcurrency(ctbRs.data || [], 12, async item => {
+            const info = await getCtbStop(item.stop);
+            return { seq: String(item.seq), stopId: item.stop, name: (info && info.name_tc) || "城巴車站", lat: info ? parseFloat(info.lat) : null, long: info ? parseFloat(info.long) : null };
+          })
+        ]);
+        if (myToken !== loadToken) return;
+
+        currentStops = kmbStops.map(ks => {
+          let matchedCtb = null;
+          let bestDist = 140;
+          if (ks.lat && ks.long) {
+            ctbStops.forEach(cs => {
+              if (cs.lat && cs.long) {
+                const d = calcDistance(ks.lat, ks.long, cs.lat, cs.long);
+                if (d < bestDist) { bestDist = d; matchedCtb = cs; }
+              }
+            });
+          }
+          return {
+            key: `JOINT-${ks.stopId}-${ks.seq}`,
+            seq: ks.seq,
+            kmbSeq: ks.seq,
+            ctbStopId: matchedCtb ? matchedCtb.stopId : null,
+            ctbBound: dir.ctbBound,
+            name: ks.name,
+            lat: ks.lat,
+            long: ks.long,
+            fareText: matchedCtb ? "九巴+城巴同站" : "九巴站點",
+            etas: []
+          };
+        });
+
+      } else if (variant.op === "MTRB") {
+        const res = await fetchJson(MTR_BUS_API, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ language: "zh", routeName: variant.route })
+        });
+        if (myToken !== loadToken) return;
+        const allBusStops = res.busStop || [];
+        const filtered = allBusStops.filter(bs => String(bs.busStopId || "").includes(`-${dir.dirFilter}`));
+        const targetList = filtered.length > 0 ? filtered : allBusStops;
+
+        currentStops = targetList.map((bs, idx) => {
+          const stopName = resolveMtrBusChineseStopName(variant.route, dir.dirFilter, idx, targetList.length);
+          return {
+            key: `MTRB-${bs.busStopId}-${idx}`,
+            seq: String(idx + 1),
+            stopId: bs.busStopId,
+            name: stopName,
+            lat: null,
+            long: null,
+            fareText: "港鐵接駁巴士（轉乘港鐵免費）",
+            etas: (bs.bus || []).map(b => {
+              const sec = parseInt(b.arrivalTimeInSecond || b.departureTimeInSecond || "0", 10);
+              return {
+                co: "MTRB",
+                coLabel: "港鐵巴",
+                time: new Date(Date.now() + sec * 1000),
+                isSched: b.isScheduled === "1"
+              };
+            })
+          };
+        });
+        renderStopsList();
+        setUpdatedStamp();
+        return;
+
+      } else if (variant.op === "GMB") {
+        const rsRes = await fetchJson(`${GMB_BASE}/route-stop/${dir.routeId}/${dir.routeSeq}`);
+        const list = (rsRes.data && rsRes.data.route_stops) || [];
+        if (myToken !== loadToken) return;
+        currentStops = list.map(item => ({
+          key: `GMB-${dir.routeId}-${dir.routeSeq}-${item.stop_seq}`,
+          seq: String(item.stop_seq),
+          stopId: item.stop_id,
+          routeId: dir.routeId,
+          routeSeq: dir.routeSeq,
+          name: item.name_tc || "專線小巴站",
+          lat: null,
+          long: null,
+          fareText: "綠色專線小巴",
+          etas: []
+        }));
+
+      } else if (variant.op === "NLB") {
+        const rsRes = await fetchJson(`${NLB_BASE}/stop.php?action=list&routeId=${encodeURIComponent(dir.routeId)}`);
+        const list = rsRes.stops || [];
+        if (myToken !== loadToken) return;
+        currentStops = list.map((item, i) => ({
+          key: `NLB-${dir.routeId}-${item.stopId}-${i}`,
+          seq: String(i + 1),
+          stopId: item.stopId,
+          routeId: dir.routeId,
+          name: item.stopName_c || "大嶼山巴士站",
+          lat: item.latitude ? parseFloat(item.latitude) : null,
+          long: item.longitude ? parseFloat(item.longitude) : null,
+          fareText: item.fare ? `平日 $${item.fare} / 假日 $${item.fareHoliday}` : "",
+          etas: []
+        }));
+      }
+
+      await refreshEtas();
+    } catch {
+      if (myToken === loadToken) {
+        stopsArea.innerHTML = `<div class="msg-box">載入車站失敗，請檢查網絡連線後點擊「刷新」。</div>`;
+      }
+    }
+  }
+
+  async function refreshEtas() {
+    if (!currentStops.length) return;
+    const myToken = loadToken;
+    const variant = foundVariants[activeVariantIdx];
+    const dir = variant.dirs[activeDirIdx];
+
+    try {
+      if (variant.op === "KMB") {
+        const etaRes = await fetchJson(`${KMB_BASE}/route-eta/${encodeURIComponent(variant.route)}/${dir.serviceType}`);
+        if (myToken !== loadToken) return;
+        const targetDir = dir.bound === "outbound" ? "O" : "I";
+        const bySeq = new Map();
+        (etaRes.data || []).forEach(item => {
+          if (item.dir !== targetDir || !item.eta) return;
+          const t = parseHkDate(item.eta);
+          if (!isValidUpcomingEta(t)) return;
+          const k = String(item.seq);
+          if (!bySeq.has(k)) bySeq.set(k, []);
+          bySeq.get(k).push({ co: "KMB", coLabel: "九巴", time: t, isSched: (item.rmk_tc || "").includes("原定") });
+        });
+        currentStops.forEach(s => { s.etas = (bySeq.get(s.seq) || []).sort((a, b) => a.time - b.time); });
+
+      } else if (variant.op === "CTB") {
+        const targetDir = dir.bound === "outbound" ? "O" : "I";
+        await mapWithConcurrency(currentStops, 10, async stop => {
+          const res = await fetchJson(`${CTB_BASE}/eta/CTB/${stop.stopId}/${encodeURIComponent(variant.route)}`).catch(() => ({ data: [] }));
+          stop.etas = (res.data || [])
+            .filter(item => item.dir === targetDir && item.eta)
+            .map(item => ({ co: "CTB", coLabel: "城巴", time: parseHkDate(item.eta), isSched: (item.rmk_tc || "").includes("原定") }))
+            .filter(item => isValidUpcomingEta(item.time))
+            .sort((a, b) => a.time - b.time);
+        });
+        if (myToken !== loadToken) return;
+
+      } else if (variant.op === "JOINT") {
+        const kmbTargetDir = dir.kmbBound === "outbound" ? "O" : "I";
+        const ctbTargetDir = dir.ctbBound === "outbound" ? "O" : "I";
+        const kmbEtaRes = await fetchJson(`${KMB_BASE}/route-eta/${encodeURIComponent(variant.route)}/${dir.kmbServiceType}`).catch(() => ({ data: [] }));
+        const kmbBySeq = new Map();
+        (kmbEtaRes.data || []).forEach(item => {
+          if (item.dir !== kmbTargetDir || !item.eta) return;
+          const t = parseHkDate(item.eta);
+          if (!isValidUpcomingEta(t)) return;
+          const k = String(item.seq);
+          if (!kmbBySeq.has(k)) kmbBySeq.set(k, []);
+          kmbBySeq.get(k).push({ co: "KMB", coLabel: "九巴", time: t, isSched: (item.rmk_tc || "").includes("原定") });
+        });
+        await mapWithConcurrency(currentStops, 10, async stop => {
+          const kmbList = kmbBySeq.get(stop.kmbSeq) || [];
+          let ctbList = [];
+          if (stop.ctbStopId) {
+            const cRes = await fetchJson(`${CTB_BASE}/eta/CTB/${stop.ctbStopId}/${encodeURIComponent(variant.route)}`).catch(() => ({ data: [] }));
+            ctbList = (cRes.data || [])
+              .filter(item => item.dir === ctbTargetDir && item.eta)
+              .map(item => ({ co: "CTB", coLabel: "城巴", time: parseHkDate(item.eta), isSched: (item.rmk_tc || "").includes("原定") }))
+              .filter(item => isValidUpcomingEta(item.time));
+          }
+          stop.etas = [...kmbList, ...ctbList].sort((a, b) => a.time - b.time);
+        });
+        if (myToken !== loadToken) return;
+
+      } else if (variant.op === "MTRB") {
+        const res = await fetchJson(MTR_BUS_API, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ language: "zh", routeName: variant.route })
+        });
+        if (myToken !== loadToken) return;
+        const mapByStop = new Map((res.busStop || []).map(b => [b.busStopId, b.bus || []]));
+        currentStops.forEach(s => {
+          const list = mapByStop.get(s.stopId) || [];
+          s.etas = list.map(b => {
+            const sec = parseInt(b.arrivalTimeInSecond || b.departureTimeInSecond || "0", 10);
+            return { co: "MTRB", coLabel: "港鐵巴", time: new Date(Date.now() + sec * 1000), isSched: b.isScheduled === "1" };
+          });
+        });
+
+      } else if (variant.op === "GMB") {
+        await mapWithConcurrency(currentStops, 10, async stop => {
+          const res = await fetchJson(`${GMB_BASE}/eta/route-stop/${stop.routeId}/${stop.routeSeq}/${stop.seq}`).catch(() => ({ data: {} }));
+          const list = (res.data && res.data.eta) || [];
+          stop.etas = list
+            .filter(item => item.timestamp)
+            .map(item => ({ co: "GMB", coLabel: "小巴", time: parseHkDate(item.timestamp), isSched: false }))
+            .filter(item => isValidUpcomingEta(item.time))
+            .sort((a, b) => a.time - b.time);
+        });
+        if (myToken !== loadToken) return;
+
+      } else if (variant.op === "NLB") {
+        await mapWithConcurrency(currentStops, 10, async stop => {
+          const res = await fetchJson(`${NLB_BASE}/stop.php?action=estimatedArrivals&routeId=${encodeURIComponent(stop.routeId)}&stopId=${encodeURIComponent(stop.stopId)}&language=zh`).catch(() => ({ estimatedArrivals: [] }));
+          const list = res.estimatedArrivals || [];
+          stop.etas = list
+            .filter(item => item.estimatedArrivalTime)
+            .map(item => ({ co: "NLB", coLabel: "嶼巴", time: parseHkDate(item.estimatedArrivalTime), isSched: item.departed === "0" }))
+            .filter(item => isValidUpcomingEta(item.time))
+            .sort((a, b) => a.time - b.time);
+        });
+        if (myToken !== loadToken) return;
+      }
+
+      renderStopsList();
+      checkArrivalAlarm();
+      setUpdatedStamp();
+    } catch {
+      setUpdatedStamp("部分數據更新失敗");
+    }
+  }
+
+  function renderStopsList() {
+    const variant = foundVariants[activeVariantIdx];
+    const isJoint = variant && variant.op === "JOINT";
+    const stopsArea = document.getElementById("stopsArea");
+
+    stopsArea.innerHTML = currentStops.map((stop, idx) => {
+      const next = stop.etas[0];
+      const quickText = next ? formatMinutes(next.time) : "暫無班次";
+      const quickCo = isJoint && next ? `<small>${escapeHtml(next.coLabel)}</small>` : "";
+      const isOpen = openedStopIdx === idx;
+      const isNearest = nearestStopKey === stop.key;
+      const isAlarmOn = watchAlert && watchAlert.stopKey === stop.key;
+
+      const detailHtml = stop.etas.length
+        ? stop.etas.slice(0, 6).map(a => {
+            const coBadge = isJoint ? `<span class="tag ${a.co === "KMB" ? "tag-co-kmb" : "tag-co-ctb"}">${escapeHtml(a.coLabel)}</span>` : "";
+            const statusBadge = a.isSched
+              ? `<span class="tag tag-sched">原定班次 (未開出)</span>`
+              : `<span class="tag tag-gps">GPS 實時</span>`;
+            return `
+              <div class="eta-row">
+                <div class="eta-min">${formatMinutes(a.time)}<span>(${formatClock(a.time)})</span></div>
+                <div class="tag-group">${coBadge}${statusBadge}</div>
+              </div>
+            `;
+          }).join("")
+        : `<div class="eta-row"><span style="color:#65676b;font-size:13px;">服務時間已過或暫無預報班次</span></div>`;
+
+      return `
+        <div class="stop-item ${isOpen ? "open" : ""} ${isNearest ? "nearest" : ""}" id="stop-card-${idx}">
+          <div class="stop-header" onclick="toggleStop(${idx})">
+            <div class="stop-left">
+              <div class="seq-num">${escapeHtml(stop.seq)}</div>
+              <div class="stop-name-wrap">
+                <div class="stop-name">${escapeHtml(stop.name)}</div>
+                <div class="stop-sub">
+                  ${isNearest ? `<span class="nearest-tag">📍 距離最近</span>` : ""}
+                  ${stop.fareText ? `<span>${escapeHtml(stop.fareText)}</span>` : ""}
+                </div>
+              </div>
+            </div>
+            <div class="quick-eta">${escapeHtml(quickText)}${quickCo}</div>
+          </div>
+          <div class="eta-panel">
+            ${detailHtml}
+            <div class="alarm-bar">
+              <span>${isAlarmOn ? "🔔 將於到站前 3 分鐘震動提醒" : "候車怕走車？開啟到站提醒"}</span>
+              <button class="btn-alarm ${isAlarmOn ? "active" : ""}" onclick="toggleStopAlarm(${idx})">
+                ${isAlarmOn ? "取消提醒" : "🔔 3分鐘前提醒"}
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function toggleStop(idx) {
+    openedStopIdx = openedStopIdx === idx ? -1 : idx;
+    renderStopsList();
+  }
+
+  function toggleStopAlarm(idx) {
+    const stop = currentStops[idx];
+    if (!stop) return;
+    if (watchAlert && watchAlert.stopKey === stop.key) {
+      watchAlert = null;
+    } else {
+      watchAlert = { stopKey: stop.key, stopName: stop.name, triggered: false };
+      if (navigator.vibrate) navigator.vibrate(80);
+    }
+    renderStopsList();
+    checkArrivalAlarm();
+  }
+
+  function checkArrivalAlarm() {
+    if (!watchAlert || watchAlert.triggered) return;
+    const stop = currentStops.find(s => s.key === watchAlert.stopKey);
+    if (!stop || !stop.etas.length) return;
+    const mins = Math.floor((stop.etas[0].time.getTime() - Date.now()) / 60000);
+    if (mins <= 3) {
+      watchAlert.triggered = true;
+      if (navigator.vibrate) navigator.vibrate([300, 150, 300, 150, 400]);
+      alert(`🚌 到站提醒：${currentQuery} 號線預計 ${mins <= 0 ? "即將" : mins + " 分鐘後"}抵達「${stop.name}」！`);
+      renderStopsList();
+    }
+  }
+
+  async function scanNearbyAllBuses() {
+    if (!navigator.geolocation) {
+      alert("你的瀏覽器不支援 GPS 定位");
+      return;
+    }
+    const myToken = ++loadToken;
+    if (autoTimer) clearInterval(autoTimer);
+    document.getElementById("opTabs").innerHTML = "";
+    document.getElementById("routeHeaderArea").innerHTML = "";
+    document.getElementById("stopsArea").innerHTML =
+      `<div class="msg-box">📡 正在定位並掃描你身邊 350 米內九巴/龍運車站...</div>`;
+
+    navigator.geolocation.getCurrentPosition(
+      async pos => {
+        try {
+          const { latitude, longitude } = pos.coords;
+          if (!cache.kmbAllStops) {
+            const res = await fetchJson(`${KMB_BASE}/stop`);
+            cache.kmbAllStops = res.data || [];
+          }
+          if (myToken !== loadToken) return;
+
+          const nearbyStops = cache.kmbAllStops
+            .map(s => ({
+              ...s,
+              dist: calcDistance(latitude, longitude, parseFloat(s.lat), parseFloat(s.long))
+            }))
+            .filter(s => s.dist <= 350)
+            .sort((a, b) => a.dist - b.dist)
+            .slice(0, 8);
+
+          if (nearbyStops.length === 0) {
+            document.getElementById("stopsArea").innerHTML =
+              `<div class="msg-box">你身邊 350 米內暫無九巴/龍運車站，請直接輸入路線號碼查詢城巴、小巴或嶼巴。</div>`;
+            return;
+          }
+
+          const stopResults = await mapWithConcurrency(nearbyStops, 6, async stop => {
+            const etaRes = await fetchJson(`${KMB_BASE}/stop-eta/${stop.stop}`).catch(() => ({ data: [] }));
+            const byRoute = new Map();
+            (etaRes.data || []).forEach(item => {
+              if (!item.eta) return;
+              const t = parseHkDate(item.eta);
+              if (!isValidUpcomingEta(t)) return;
+              const k = `${item.route}-${item.dest_tc}`;
+              if (!byRoute.has(k) || t < byRoute.get(k).time) {
+                byRoute.set(k, { route: item.route, dest: item.dest_tc, time: t });
+              }
+            });
+            const routes = Array.from(byRoute.values()).sort((a, b) => a.time - b.time);
+            return { stop, routes };
+          });
+          if (myToken !== loadToken) return;
+
+          document.getElementById("stopsArea").innerHTML = stopResults.map(({ stop, routes }) => `
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <div style="font-size:15px;font-weight:800;">📍 ${escapeHtml(stop.name_tc || "巴士站")}</div>
+                <span class="nearest-tag">約 ${Math.round(stop.dist)} 米</span>
+              </div>
+              ${routes.length
+                ? routes.slice(0, 8).map(r => `
+                    <div class="rail-row" style="cursor:pointer;" onclick="document.getElementById('routeInput').value='${escapeHtml(r.route)}';searchAllBus();">
+                      <div>
+                        <b style="font-size:16px;color:var(--kmb);margin-right:8px;">${escapeHtml(r.route)}</b>
+                        <span style="font-size:13px;">往 ${escapeHtml(r.dest)}</span>
+                      </div>
+                      <div style="font-weight:800;font-size:15px;">${formatMinutes(r.time)}</div>
+                    </div>
+                  `).join("")
+                : `<div style="font-size:13px;color:var(--subtext);">暫無即將到站班次</div>`
+              }
+            </div>
+          `).join("");
+          setUpdatedStamp("附近雷達完成");
+        } catch {
+          document.getElementById("stopsArea").innerHTML = `<div class="msg-box">附近車站掃描失敗，請重試。</div>`;
+        }
+      },
+      () => alert("無法取得位置，請允許瀏覽器使用 GPS 定位。"),
+      { enableHighAccuracy: true, timeout: 8000 }
+    );
+  }
+
+  async function locateNearestStopOnRoute() {
+    if (!navigator.geolocation || !currentStops.length) return;
+    setUpdatedStamp("定位中...");
+    navigator.geolocation.getCurrentPosition(
+      async pos => {
+        const { latitude, longitude } = pos.coords;
+        const variant = foundVariants[activeVariantIdx];
+        if (variant && variant.op === "GMB") {
+          await mapWithConcurrency(currentStops, 10, async s => {
+            if (s.lat && s.long) return;
+            if (cache.gmbStopCoords.has(s.stopId)) {
+              const c = cache.gmbStopCoords.get(s.stopId);
+              s.lat = c.lat; s.long = c.long; return;
+            }
+            const res = await fetchJson(`${GMB_BASE}/stop/${s.stopId}`).catch(() => null);
+            const wgs = res && res.data && res.data.coordinates && res.data.coordinates.wgs84;
+            if (wgs) {
+              s.lat = wgs.latitude; s.long = wgs.longitude;
+              cache.gmbStopCoords.set(s.stopId, { lat: s.lat, long: s.long });
+            }
+          });
+        }
+        let minDist = Infinity, bestIdx = -1;
+        currentStops.forEach((s, idx) => {
+          if (s.lat && s.long) {
+            const d = calcDistance(latitude, longitude, s.lat, s.long);
+            if (d < minDist) { minDist = d; bestIdx = idx; }
+          }
+        });
+        if (bestIdx >= 0) {
+          nearestStopKey = currentStops[bestIdx].key;
+          openedStopIdx = bestIdx;
+          renderStopsList();
+          const card = document.getElementById(`stop-card-${bestIdx}`);
+          if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
+          setUpdatedStamp(`最近站約 ${Math.round(minDist)} 米`);
+        } else {
+          setUpdatedStamp("此路線暫無座標");
+        }
+      },
+      () => alert("無法取得位置，請允許定位權限。"),
+      { enableHighAccuracy: true, timeout: 8000 }
+    );
+  }
+
+  // ==================== 10. 港铁重铁 + 机场快线模块 ====================
+  function initMtrSelectors() {
+    const lineSel = document.getElementById("mtrLineSelect");
+    lineSel.innerHTML = MTR_LINES.map((l, idx) => `<option value="${idx}">${escapeHtml(l.name)}</option>`).join("");
+    onMtrLineChange(false);
+  }
+
+  function onMtrLineChange(shouldFetch = true) {
+    const lineIdx = parseInt(document.getElementById("mtrLineSelect").value || "0", 10);
+    const line = MTR_LINES[lineIdx];
+    const staSel = document.getElementById("mtrStaSelect");
+    staSel.innerHTML = line.stations.map(([code, name]) => `<option value="${code}">${escapeHtml(name)}站</option>`).join("");
+    if (shouldFetch) loadMtrEta();
+  }
+
+  async function loadMtrEta() {
+    const lineIdx = parseInt(document.getElementById("mtrLineSelect").value || "0", 10);
+    const line = MTR_LINES[lineIdx];
+    const sta = document.getElementById("mtrStaSelect").value;
+    const area = document.getElementById("mtrResultArea");
+    area.innerHTML = `<div class="msg-box">正在載入港鐵實時列車班次...</div>`;
+
+    try {
+      const res = await fetchJson(`${MTR_RAIL_API}?line=${encodeURIComponent(line.code)}&sta=${encodeURIComponent(sta)}&lang=TC`);
+      if (res.status === 0 && res.message) {
+        area.innerHTML = `<div class="msg-box">⚠️ 港鐵服務提示：${escapeHtml(res.message)}</div>`;
+        return;
+      }
+      const key = `${line.code}-${sta}`;
+      const info = res.data && res.data[key];
+      if (!info) {
+        area.innerHTML = `<div class="msg-box">暫無此車站列車數據（可能已過服務時間）。</div>`;
+        return;
+      }
+
+      const renderDirBlock = (trains, title) => {
+        if (!trains || !trains.length) return "";
+        return `
+          <div class="card">
+            <div class="rail-dir-title">
+              <span>${escapeHtml(title)}</span>
+              <span style="color:${line.color};font-size:12px;">${escapeHtml(line.name.split(" ")[0])}</span>
+            </div>
+            ${trains.map(t => {
+              const destName = STATION_NAME_MAP[t.dest] || t.dest;
+              const mins = parseInt(t.ttnt || "0", 10);
+              return `
+                <div class="rail-row">
+                  <div>
+                    <b style="font-size:16px;">往 ${escapeHtml(destName)}</b>
+                    <span class="tag tag-plat" style="margin-left:6px;">${escapeHtml(t.plat)} 號月台</span>
+                  </div>
+                  <div style="font-weight:800;font-size:16px;color:var(--accent);">
+                    ${mins <= 0 ? "即將到達" : mins + " 分鐘"}
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `;
+      };
+
+      const html = renderDirBlock(info.UP, "上行方向列車") + renderDirBlock(info.DOWN, "下行方向列車");
+      area.innerHTML = html || `<div class="msg-box">目前暫無即將到達的列車班次。</div>`;
+      setUpdatedStamp();
+    } catch {
+      area.innerHTML = `<div class="msg-box">港鐵數據讀取失敗，請稍後重試。</div>`;
+    }
+  }
+
+  // ==================== 11. 港铁轻铁模块（全部 68 站中文名按区域分组） ====================
+  function initLrtSelector() {
+    const sel = document.getElementById("lrtStaSelect");
+    sel.innerHTML = LRT_STATION_GROUPS.map(g => `
+      <optgroup label="${escapeHtml(g.group)}">
+        ${g.stations.map(([id, name]) => `<option value="${escapeHtml(id)}">輕鐵 · ${escapeHtml(name)}站</option>`).join("")}
+      </optgroup>
+    `).join("");
+  }
+
+  async function loadLrtEta() {
+    const staId = document.getElementById("lrtStaSelect").value;
+    const area = document.getElementById("lrtResultArea");
+    area.innerHTML = `<div class="msg-box">正在載入輕鐵實時到站時間...</div>`;
+
+    try {
+      const res = await fetchJson(`${MTR_LRT_API}?station_id=${encodeURIComponent(staId)}`);
+      const platforms = res.platform_list || [];
+      if (!platforms.length) {
+        area.innerHTML = `<div class="msg-box">暫無輕鐵班次預報。</div>`;
+        return;
+      }
+
+      area.innerHTML = platforms.map(p => `
+        <div class="card">
+          <div class="rail-dir-title">
+            <span>🚉 ${escapeHtml(p.platform_id)} 號月台</span>
+          </div>
+          ${(p.route_list || []).map(r => `
+            <div class="rail-row">
+              <div>
+                <b style="font-size:16px;color:#d97706;margin-right:8px;">${escapeHtml(r.route_no)}</b>
+                <span style="font-size:14px;font-weight:700;">往 ${escapeHtml(r.dest_ch)}</span>
+                <span style="font-size:11px;color:var(--subtext);margin-left:5px;">(${r.train_length === 2 ? "拖卡" : "單卡"})</span>
+              </div>
+              <div style="font-weight:800;font-size:15px;color:var(--accent);">
+                ${escapeHtml(r.time_ch || "即將到站")}
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      `).join("");
+      setUpdatedStamp();
+    } catch {
+      area.innerHTML = `<div class="msg-box">輕鐵數據讀取失敗，請重試。</div>`;
+    }
+  }
+
+  // ==================== 12. 香港电车 (叮叮车) 全中文站名模块 ====================
+  function onTramDirChange(shouldFetch = true) {
+    const dir = document.getElementById("tramDirSelect").value;
+    const stops = TRAM_STOPS[dir] || [];
+    document.getElementById("tramStopSelect").innerHTML = stops.map(
+      ([code, name]) => `<option value="${escapeHtml(code)}">電車 · ${escapeHtml(name)}</option>`
+    ).join("");
+    if (shouldFetch) loadTramEta();
+  }
+
+  async function loadTramEta() {
+    const code = document.getElementById("tramStopSelect").value;
+    const area = document.getElementById("tramResultArea");
+    area.innerHTML = `<div class="msg-box">正在載入香港電車實時到站...</div>`;
+
+    try {
+      const res = await fetch(`${TRAM_API}?stop_code=${encodeURIComponent(code)}`);
+      const xmlText = await res.text();
+      const doc = new DOMParser().parseFromString(xmlText, "text/xml");
+      const etas = Array.from(doc.querySelectorAll("eta"));
+
+      if (!etas.length) {
+        area.innerHTML = `<div class="msg-box">暫無即將抵達此站的電車班次（或已過服務時間）。</div>`;
+        return;
+      }
+
+      area.innerHTML = `
+        <div class="card">
+          <div class="rail-dir-title">
+            <span>🚋 即將抵達電車（成人統一票價 $3.3）</span>
+          </div>
+          ${etas.map(node => {
+            const sec = parseInt(node.getAttribute("arrive_in_second") || "0", 10);
+            const mins = Math.floor(sec / 60);
+            const dest = node.getAttribute("dest_tc") || "電車";
+            return `
+              <div class="rail-row">
+                <div>
+                  <b style="font-size:16px;">往 ${escapeHtml(dest)}</b>
+                </div>
+                <div style="font-weight:800;font-size:16px;color:#0d8a45;">
+                  ${mins <= 0 ? "即將到站" : mins + " 分鐘"}
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      `;
+      setUpdatedStamp();
+    } catch {
+      area.innerHTML = `<div class="msg-box">電車實時接口暫時繁忙，請點擊刷新重試。</div>`;
+    }
+  }
+
+  // ==================== 13. 全港渡轮航线模块 ====================
+  function renderFerries() {
+    document.getElementById("ferryListArea").innerHTML = FERRY_ROUTES.map(f => `
+      <div class="ferry-item">
+        <div class="ferry-title">${escapeHtml(f.name)}</div>
+        <div class="ferry-meta">
+          ⏱️ 班次頻率：${escapeHtml(f.freq)}（${escapeHtml(f.time)}）<br/>
+          💰 參考票價：${escapeHtml(f.fare)}<br/>
+          📍 上落碼頭：${escapeHtml(f.pier)}
+        </div>
+      </div>
+    `).join("");
+  }
+
+  // ==================== 14. 启动初始化 ====================
+  document.getElementById("routeInput").addEventListener("keydown", e => {
+    if (e.key === "Enter") searchAllBus();
+  });
+
+  initMtrSelectors();
+  initLrtSelector();
+  onTramDirChange(false);
+  renderFerries();
+  searchAllBus();
+</script>
+</body>
+</html>
